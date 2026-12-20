@@ -1,24 +1,4 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-.env
-
-# Jupyter
-.ipynb_checkpoints/
-
-# Virtual environment
-venv/
 .venv/
-
-# Large / generated artifacts — uncomment to ignore if you want a lean repo
-# data/raw/*.csv
-# models/*.pkl
-# reports/figures/*.png
-# reports/predictions/*.csv
-# reports/feature_importance.csv
-
-# OS
-.DS_Store
-Thumbs.db
+.vscode/
+__pycache__/
+.ipynb_checkpoints/
