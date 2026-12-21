@@ -1,109 +1,101 @@
-"""Model training, tuning, prediction, and persistence.
+"""Pipelines, candidate models, tuning and saving.
 
-Everything is wrapped in an sklearn Pipeline so that:
-  - OneHotEncoder + StandardScaler are fitted on TRAIN only
-  - best_model.pkl carries the preprocessing + model as one artifact
-  - pipe.predict(new_raw_df) works end-to-end without manual scaling
+Every model sits in one Pipeline (impute, scale, one-hot encode, estimator), so all
+preprocessing is fitted on training rows only and travels inside the saved file.
 """
-from pathlib import Path
 import joblib
-
-from sklearn.compose import ColumnTransformer
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
-from sklearn.linear_model import LinearRegression
-from sklearn.tree import DecisionTreeRegressor
-from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+import numpy as np
+from sklearn.base import clone
+from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
+from sklearn.decomposition import PCA
+from sklearn.dummy import DummyRegressor
+from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LinearRegression, Ridge
 from sklearn.model_selection import GridSearchCV
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.tree import DecisionTreeRegressor
 
-from src.feature_extraction import NUMERIC_FEATURES, CATEGORICAL_FEATURES
+from src.data_loader import ROOT
+from src.feature_extraction import (CATEGORICAL_FEATURES, NUMERIC_FEATURES, SEED,
+                                    create_features)
 
-MODEL_PATH = Path("models/best_model.pkl")
-
-
-def build_preprocessor() -> ColumnTransformer:
-    """Numeric -> StandardScaler ; Categorical -> OneHotEncoder."""
-    return ColumnTransformer(
-        transformers=[
-            ("num", StandardScaler(), NUMERIC_FEATURES),
-            ("cat", OneHotEncoder(handle_unknown="ignore"), CATEGORICAL_FEATURES),
-        ],
-        remainder="drop",
-    )
+MODEL_PATH = ROOT / "models" / "best_model.pkl"
 
 
-def build_pipeline(model) -> Pipeline:
-    """Wrap a regressor with the shared preprocessor."""
-    return Pipeline([
-        ("preprocessor", build_preprocessor()),
-        ("model", model),
-    ])
+def build_preprocessor(numeric=None, categorical=None, pca_components=None) -> ColumnTransformer:
+    """Numbers: median fill, scale (and optional PCA). Text: most-common fill, one-hot."""
+    numeric = NUMERIC_FEATURES if numeric is None else numeric
+    categorical = CATEGORICAL_FEATURES if categorical is None else categorical
+    num_steps = [("fill", SimpleImputer(strategy="median")),
+                 ("scale", StandardScaler())]
+    if pca_components:
+        num_steps.append(
+            ("pca", PCA(n_components=pca_components, random_state=SEED)))
+    parts = []
+    if numeric:
+        parts.append(("num", Pipeline(num_steps), list(numeric)))
+    if categorical:
+        cat_steps = [("fill", SimpleImputer(strategy="most_frequent")),
+                     ("onehot", OneHotEncoder(handle_unknown="infrequent_if_exist",
+                                              min_frequency=5, sparse_output=False))]
+        parts.append(("cat", Pipeline(cat_steps), list(categorical)))
+    return ColumnTransformer(parts, remainder="drop")
+
+
+def build_pipeline(estimator, numeric=None, categorical=None, pca_components=None, log_target=False):
+    """Preprocessor + estimator. With log_target the model learns log(price) and predicts rupees."""
+    pipe = Pipeline([("prep", build_preprocessor(numeric, categorical, pca_components)),
+                     ("model", clone(estimator))])
+    if log_target:
+        return TransformedTargetRegressor(regressor=pipe, func=np.log, inverse_func=np.exp)
+    return pipe
 
 
 def candidate_models() -> dict:
-    """Models to compare. Add/remove as needed."""
+    """Models that are compared. Edit this dictionary to add or remove a model."""
     return {
-        "linear": LinearRegression(),
-        "tree":   DecisionTreeRegressor(random_state=42),
-        "rf":     RandomForestRegressor(random_state=42, n_jobs=-1),
-        "gb":     GradientBoostingRegressor(random_state=42),
+        "Baseline (median price)": DummyRegressor(strategy="median"),
+        "Linear regression": LinearRegression(),
+        "Ridge regression": Ridge(alpha=1.0),
+        "Decision tree": DecisionTreeRegressor(random_state=SEED),
+        "Random forest": RandomForestRegressor(n_estimators=200, random_state=SEED),
+        "Gradient boosting": GradientBoostingRegressor(random_state=SEED),
     }
 
 
-def train_all(X_train, y_train) -> dict:
-    """Fit every candidate pipeline and return {name: fitted_pipeline}."""
-    fitted = {}
-    for name, model in candidate_models().items():
-        pipe = build_pipeline(model)
-        pipe.fit(X_train, y_train)
-        fitted[name] = pipe
-    return fitted
+PARAM_GRIDS = {
+    "Ridge regression": {"alpha": [0.01, 0.1, 1, 3, 10, 30, 100]},
+    "Decision tree": {"max_depth": [4, 6, 8, 12, None], "min_samples_leaf": [1, 3, 5]},
+    "Random forest": {"max_depth": [None, 10], "min_samples_leaf": [1, 3, 5],
+                      "max_features": [1.0, 0.5]},
+    "Gradient boosting": {"n_estimators": [100, 200, 400], "learning_rate": [0.05, 0.1],
+                          "max_depth": [2, 3, 4]},
+}
 
 
-def tune_random_forest(X_train, y_train, cv: int = 5) -> GridSearchCV:
-    """Hyperparameter search for RandomForest inside the pipeline."""
-    pipe = build_pipeline(RandomForestRegressor(random_state=42, n_jobs=-1))
-    param_grid = {
-        "model__n_estimators": [100, 200],
-        "model__max_depth":    [None, 10, 20],
-        "model__min_samples_leaf": [1, 2],
-    }
-    grid = GridSearchCV(pipe, param_grid, cv=cv,
-                        scoring="neg_root_mean_squared_error",
-                        n_jobs=-1)
-    grid.fit(X_train, y_train)
-    return grid
+def tune(name, X, y, splits, log_target=False, numeric=None, categorical=None, pca_components=None):
+    """Grid search with grouped folds. The best setting is refitted on all rows given."""
+    prefix = "regressor__model__" if log_target else "model__"
+    grid = {prefix + k: v for k, v in PARAM_GRIDS[name].items()}
+    pipe = build_pipeline(
+        candidate_models()[name], numeric, categorical, pca_components, log_target)
+    search = GridSearchCV(pipe, grid, cv=splits, scoring="neg_root_mean_squared_error",
+                          n_jobs=-1, refit=True)
+    return search.fit(X, y)
 
 
-def save_model(pipe: Pipeline, path: Path = MODEL_PATH) -> Path:
+def save_model(pipe, path=MODEL_PATH):
     path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(pipe, path)
     return path
 
 
-def load_model(path: Path = MODEL_PATH) -> Pipeline:
+def load_model(path=MODEL_PATH):
     return joblib.load(path)
 
 
-def predict(pipe: Pipeline, X) -> "np.ndarray":
-    return pipe.predict(X)
-
-
-def get_feature_names(pipe: Pipeline) -> list[str]:
-    """Return final feature names after ColumnTransformer."""
-    pre = pipe.named_steps["preprocessor"]
-    return list(pre.get_feature_names_out())
-
-
-def get_model_importances(pipe: Pipeline) -> "pd.Series":
-    """Return feature importances or |coef| as a Series indexed by name."""
-    import pandas as pd
-    names = get_feature_names(pipe)
-    model = pipe.named_steps["model"]
-    if hasattr(model, "feature_importances_"):
-        vals = model.feature_importances_
-    elif hasattr(model, "coef_"):
-        vals = model.coef_
-    else:
-        return pd.Series(dtype=float)
-    return pd.Series(vals, index=names).sort_values(key=abs, ascending=False)
+def predict_price(pipe, specs):
+    """Predict price from a cleaned specs table (before feature creation)."""
+    return pipe.predict(create_features(specs)[NUMERIC_FEATURES + CATEGORICAL_FEATURES])
