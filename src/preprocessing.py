@@ -118,6 +118,30 @@ def find_issues(raw: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame({"Issue": issues.keys(), "Count": issues.values()})
 
 
+def iqr_limits(s: pd.Series):
+    """Lower and upper outlier limits (1.5 x IQR rule)."""
+    q1, q3 = s.quantile([0.25, 0.75])
+    iqr = q3 - q1
+    return q1 - 1.5 * iqr, q3 + 1.5 * iqr
+
+
+def outlier_summary(df: pd.DataFrame, cols: list) -> pd.DataFrame:
+    """Outlier limits and counts for each column (1.5 x IQR rule)."""
+    rows = []
+    for c in cols:
+        low, high = iqr_limits(df[c])
+        below, above = int((df[c] < low).sum()), int((df[c] > high).sum())
+        rows.append({"Feature": c, "Lower limit": low, "Upper limit": high, "Below": below,
+                     "Above": above, "Share of phones (%)": (below + above) / len(df) * 100})
+    return pd.DataFrame(rows)
+
+
+def cap_outliers(s: pd.Series) -> pd.Series:
+    """Copy of a column with values pulled back to the outlier limits."""
+    low, high = iqr_limits(s)
+    return s.clip(low, high)
+
+
 def suspect_ram(df: pd.DataFrame) -> pd.DataFrame:
     """Phones with 3 GB RAM or less but a price above 15,000 (possible entry errors)."""
     return df[(df["RAM"] <= 3) & (df[TARGET_COL] > 15000)]
